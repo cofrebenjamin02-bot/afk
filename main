@@ -1,0 +1,436 @@
+name: Crear y compilar APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Crear los archivos de la app
+        run: |
+          set -e
+          mkdir -p app/src/main/res/layout app/src/main/java/com/mev/camarausb
+          cat > settings.gradle.kts << 'FIN_DE_ARCHIVO'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "CamaraUSB"
+          include(":app")
+          FIN_DE_ARCHIVO
+          cat > build.gradle.kts << 'FIN_DE_ARCHIVO'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          FIN_DE_ARCHIVO
+          cat > gradle.properties << 'FIN_DE_ARCHIVO'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          FIN_DE_ARCHIVO
+          cat > app/build.gradle.kts << 'FIN_DE_ARCHIVO'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.mev.camarausb"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.mev.camarausb"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              val camerax = "1.3.4"
+              implementation("androidx.camera:camera-core:$camerax")
+              implementation("androidx.camera:camera-camera2:$camerax")
+              implementation("androidx.camera:camera-lifecycle:$camerax")
+              implementation("androidx.camera:camera-view:$camerax")
+          }
+          FIN_DE_ARCHIVO
+          cat > app/src/main/AndroidManifest.xml << 'FIN_DE_ARCHIVO'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.CAMERA" />
+              <!-- Necesario para abrir el socket local (solo escucha en 127.0.0.1, nada sale a internet) -->
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Camara USB"
+                  android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          FIN_DE_ARCHIVO
+          cat > app/src/main/res/layout/activity_main.xml << 'FIN_DE_ARCHIVO'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#000000">
+
+              <androidx.camera.view.PreviewView
+                  android:id="@+id/previewView"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent" />
+
+              <TextView
+                  android:id="@+id/statusText"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_gravity="top|start"
+                  android:layout_margin="12dp"
+                  android:background="#99000000"
+                  android:padding="8dp"
+                  android:textColor="#FFFFFF"
+                  android:textSize="14sp" />
+
+              <Button
+                  android:id="@+id/switchButton"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_gravity="bottom|end"
+                  android:layout_margin="16dp"
+                  android:text="Cambiar camara" />
+          </FrameLayout>
+          FIN_DE_ARCHIVO
+          cat > app/src/main/java/com/mev/camarausb/MjpegServer.kt << 'FIN_DE_ARCHIVO'
+          package com.mev.camarausb
+
+          import java.io.BufferedOutputStream
+          import java.net.InetAddress
+          import java.net.InetSocketAddress
+          import java.net.ServerSocket
+          import java.net.Socket
+          import java.util.concurrent.atomic.AtomicInteger
+          import kotlin.concurrent.thread
+
+          /**
+           * Servidor MJPEG minimo. Escucha SOLO en 127.0.0.1 (el PC llega a el con `adb forward`),
+           * asi que no queda expuesto a la red Wi-Fi.
+           */
+          class MjpegServer(private val port: Int) {
+
+              private class Frame(val jpeg: ByteArray, val rotation: Int, val seq: Long)
+
+              @Volatile private var running = false
+              @Volatile private var latest: Frame? = null
+              private var seqCounter = 0L
+              private val clients = AtomicInteger(0)
+              private var serverSocket: ServerSocket? = null
+
+              fun hasClients(): Boolean = clients.get() > 0
+              fun clientCount(): Int = clients.get()
+
+              /** Publica el ultimo cuadro (lo llama el analizador de la camara). */
+              fun publish(jpeg: ByteArray, rotationDegrees: Int) {
+                  seqCounter++
+                  latest = Frame(jpeg, rotationDegrees, seqCounter)
+              }
+
+              fun start() {
+                  if (running) return
+                  running = true
+                  thread(name = "mjpeg-accept", isDaemon = true) {
+                      try {
+                          val ss = ServerSocket()
+                          ss.reuseAddress = true
+                          ss.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 4)
+                          serverSocket = ss
+                          while (running) {
+                              val socket = ss.accept()
+                              thread(name = "mjpeg-client", isDaemon = true) { handle(socket) }
+                          }
+                      } catch (_: Exception) {
+                          // el socket se cerro al detener el servidor
+                      }
+                  }
+              }
+
+              fun stop() {
+                  running = false
+                  try { serverSocket?.close() } catch (_: Exception) {}
+              }
+
+              private fun handle(socket: Socket) {
+                  clients.incrementAndGet()
+                  try {
+                      socket.tcpNoDelay = true
+                      val reader = socket.getInputStream().bufferedReader()
+                      var line = reader.readLine()
+                      while (!line.isNullOrEmpty()) line = reader.readLine()   // ignora la peticion HTTP
+
+                      val out = BufferedOutputStream(socket.getOutputStream())
+                      out.write(
+                          ("HTTP/1.1 200 OK\r\n" +
+                              "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n" +
+                              "Cache-Control: no-cache\r\n" +
+                              "Connection: close\r\n\r\n").toByteArray()
+                      )
+                      out.flush()
+
+                      var lastSeq = -1L
+                      while (running && !socket.isClosed) {
+                          val f = latest
+                          if (f == null || f.seq == lastSeq) {
+                              Thread.sleep(5)
+                              continue
+                          }
+                          lastSeq = f.seq
+                          out.write(
+                              ("--frame\r\n" +
+                                  "Content-Type: image/jpeg\r\n" +
+                                  "Content-Length: ${f.jpeg.size}\r\n" +
+                                  "X-Rotation: ${f.rotation}\r\n\r\n").toByteArray()
+                          )
+                          out.write(f.jpeg)
+                          out.write("\r\n".toByteArray())
+                          out.flush()
+                      }
+                  } catch (_: Exception) {
+                      // el PC se desconecto
+                  } finally {
+                      clients.decrementAndGet()
+                      try { socket.close() } catch (_: Exception) {}
+                  }
+              }
+          }
+          FIN_DE_ARCHIVO
+          cat > app/src/main/java/com/mev/camarausb/ImageUtils.kt << 'FIN_DE_ARCHIVO'
+          package com.mev.camarausb
+
+          import android.graphics.ImageFormat
+          import android.graphics.Rect
+          import android.graphics.YuvImage
+          import androidx.camera.core.ImageProxy
+          import java.io.ByteArrayOutputStream
+
+          /** Convierte un cuadro YUV_420_888 de CameraX a JPEG. */
+          fun ImageProxy.toJpeg(quality: Int): ByteArray {
+              val w = width
+              val h = height
+              val nv21 = ByteArray(w * h * 3 / 2)
+
+              val yPlane = planes[0]
+              val uPlane = planes[1]
+              val vPlane = planes[2]
+              val yBuf = yPlane.buffer
+              val uBuf = uPlane.buffer
+              val vBuf = vPlane.buffer
+
+              var pos = 0
+              for (row in 0 until h) {
+                  yBuf.position(row * yPlane.rowStride)
+                  yBuf.get(nv21, pos, w)
+                  pos += w
+              }
+              for (row in 0 until h / 2) {
+                  for (col in 0 until w / 2) {
+                      nv21[pos++] = vBuf.get(row * vPlane.rowStride + col * vPlane.pixelStride)
+                      nv21[pos++] = uBuf.get(row * uPlane.rowStride + col * uPlane.pixelStride)
+                  }
+              }
+
+              val out = ByteArrayOutputStream(w * h / 4)
+              YuvImage(nv21, ImageFormat.NV21, w, h, null)
+                  .compressToJpeg(Rect(0, 0, w, h), quality, out)
+              return out.toByteArray()
+          }
+          FIN_DE_ARCHIVO
+          cat > app/src/main/java/com/mev/camarausb/MainActivity.kt << 'FIN_DE_ARCHIVO'
+          package com.mev.camarausb
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.util.Size
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.Preview
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import java.util.concurrent.ExecutorService
+          import java.util.concurrent.Executors
+
+          class MainActivity : AppCompatActivity() {
+
+              companion object {
+                  const val PORT = 8080
+                  const val JPEG_QUALITY = 80
+              }
+
+              private lateinit var previewView: PreviewView
+              private lateinit var statusText: TextView
+              private lateinit var analysisExecutor: ExecutorService
+              private val server = MjpegServer(PORT)
+              private var useFront = false
+              private val ui = Handler(Looper.getMainLooper())
+
+              private val permissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                      if (granted) {
+                          startCamera()
+                      } else {
+                          Toast.makeText(this, "Se necesita permiso de camara", Toast.LENGTH_LONG).show()
+                          finish()
+                      }
+                  }
+
+              private val statusUpdater = object : Runnable {
+                  override fun run() {
+                      val n = server.clientCount()
+                      statusText.text = if (n > 0) "Transmitiendo al PC ($n conectado)"
+                      else "Esperando al PC... (puerto $PORT)"
+                      ui.postDelayed(this, 1000)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+                  previewView = findViewById(R.id.previewView)
+                  statusText = findViewById(R.id.statusText)
+                  analysisExecutor = Executors.newSingleThreadExecutor()
+
+                  findViewById<Button>(R.id.switchButton).setOnClickListener {
+                      useFront = !useFront
+                      startCamera()
+                  }
+
+                  server.start()
+                  ui.post(statusUpdater)
+
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                      == PackageManager.PERMISSION_GRANTED
+                  ) {
+                      startCamera()
+                  } else {
+                      permissionLauncher.launch(Manifest.permission.CAMERA)
+                  }
+              }
+
+              private fun startCamera() {
+                  val providerFuture = ProcessCameraProvider.getInstance(this)
+                  providerFuture.addListener({
+                      val provider = providerFuture.get()
+
+                      val preview = Preview.Builder().build().also {
+                          it.setSurfaceProvider(previewView.surfaceProvider)
+                      }
+
+                      val analysis = ImageAnalysis.Builder()
+                          .setTargetResolution(Size(1280, 720))
+                          .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                          .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                          .build()
+
+                      analysis.setAnalyzer(analysisExecutor) { image ->
+                          try {
+                              // Solo codifica si el PC esta conectado (ahorra bateria)
+                              if (server.hasClients()) {
+                                  server.publish(image.toJpeg(JPEG_QUALITY), image.imageInfo.rotationDegrees)
+                              }
+                          } finally {
+                              image.close()
+                          }
+                      }
+
+                      val selector = if (useFront) CameraSelector.DEFAULT_FRONT_CAMERA
+                      else CameraSelector.DEFAULT_BACK_CAMERA
+
+                      try {
+                          provider.unbindAll()
+                          provider.bindToLifecycle(this, selector, preview, analysis)
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "No se pudo abrir la camara: ${e.message}", Toast.LENGTH_LONG).show()
+                      }
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  ui.removeCallbacks(statusUpdater)
+                  server.stop()
+                  analysisExecutor.shutdown()
+              }
+          }
+          FIN_DE_ARCHIVO
+          echo "Archivos creados:" && find app -type f
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Preparar SDK de Android
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Compilar APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CamaraUSB-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
